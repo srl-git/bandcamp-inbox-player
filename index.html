@@ -1,0 +1,334 @@
+
+<!DOCTYPE html>
+<html>
+  <head>
+    <base target="_top">
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0">
+    <?!= include('Styles'); ?>
+    <script>
+      const PAGE_SIZE = 20;
+      const THEME_STORAGE_KEY = 'bc_theme';
+      let nextStart = 0;
+      let loading = false;
+      let prefetching = false;
+      let prefetchedPage = null;
+      let hasMore = true;
+      let settingsLoaded = false;
+
+      function getPreferredTheme() {
+        const stored = localStorage.getItem(THEME_STORAGE_KEY);
+        if (stored === 'dark' || stored === 'light') return stored;
+        return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+          ? 'dark'
+          : 'light';
+      }
+
+      function applyTheme(theme) {
+        document.documentElement.setAttribute('data-theme', theme);
+        localStorage.setItem(THEME_STORAGE_KEY, theme);
+      }
+
+      applyTheme(getPreferredTheme());
+
+      function setLoadingState(isVisible, text) {
+        const status = document.querySelector('#load-status');
+        const textNode = document.querySelector('#load-status-text');
+        if (!status || !textNode) return;
+        status.classList.remove('done');
+        textNode.textContent = text || 'Loading more releases…';
+        status.classList.toggle('visible', Boolean(isVisible));
+      }
+
+      function setFinishedState(text) {
+        const status = document.querySelector('#load-status');
+        const textNode = document.querySelector('#load-status-text');
+        if (!status || !textNode) return;
+        textNode.textContent = text || 'You are up to date.';
+        status.classList.remove('visible');
+        status.classList.add('done');
+      }
+
+      function requestPage(start) {
+        return new Promise((resolve, reject) => {
+          google.script.run
+            .withSuccessHandler(resolve)
+            .withFailureHandler(reject)
+            .loadEmailsPage(start, PAGE_SIZE);
+        });
+      }
+
+      function requestSettings() {
+        return new Promise((resolve, reject) => {
+          google.script.run
+            .withSuccessHandler(resolve)
+            .withFailureHandler(reject)
+            .getSettings();
+        });
+      }
+
+      function saveSettingsRequest(payload) {
+        return new Promise((resolve, reject) => {
+          google.script.run
+            .withSuccessHandler(resolve)
+            .withFailureHandler(reject)
+            .saveSettings(payload);
+        });
+      }
+
+      function appendPlayers(html) {
+        if (!html) return;
+        const container = document.querySelector('.players-wrapper');
+        container.insertAdjacentHTML('beforeend', html);
+      }
+
+      function resetFeed() {
+        nextStart = 0;
+        loading = false;
+        prefetching = false;
+        prefetchedPage = null;
+        hasMore = true;
+        document.querySelector('.players-wrapper').innerHTML = '';
+        setLoadingState(false);
+      }
+
+      function toggleSettingsPanel(forceOpen) {
+        const panel = document.querySelector('#settings-panel');
+        const backdrop = document.querySelector('#settings-backdrop');
+        const toggleBtn = document.querySelector('#settings-toggle-btn');
+        if (!panel) return;
+        const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : !panel.classList.contains('open');
+        panel.classList.toggle('open', shouldOpen);
+        if (backdrop) {
+          backdrop.classList.toggle('open', shouldOpen);
+        }
+        document.body.classList.toggle('settings-open', shouldOpen);
+        if (toggleBtn) {
+          toggleBtn.setAttribute('aria-expanded', shouldOpen ? 'true' : 'false');
+        }
+      }
+
+      async function loadSettingsIntoForm() {
+        const input = document.querySelector('#subject-text-input');
+        if (!input) return;
+        try {
+          const settings = await requestSettings();
+          input.value = settings && settings.subjectText ? settings.subjectText : '';
+          settingsLoaded = true;
+        } catch (e) {
+          settingsLoaded = false;
+        }
+      }
+
+      async function onSaveSettings() {
+        const input = document.querySelector('#subject-text-input');
+        const saveBtn = document.querySelector('#save-settings-btn');
+        if (!input || !saveBtn) return;
+
+        saveBtn.disabled = true;
+        setLoadingState(true, 'Saving settings…');
+        try {
+          const result = await saveSettingsRequest({ subjectText: input.value });
+          input.value = result.subjectText;
+          toggleSettingsPanel(false);
+          resetFeed();
+          await primeInitialLoad();
+        } finally {
+          saveBtn.disabled = false;
+          setLoadingState(false);
+        }
+      }
+
+      function setupSettingsUI() {
+        const toggleBtn = document.querySelector('#settings-toggle-btn');
+        const backdrop = document.querySelector('#settings-backdrop');
+        const panel = document.querySelector('#settings-panel');
+        const saveBtn = document.querySelector('#save-settings-btn');
+        const resetBtn = document.querySelector('#reset-settings-btn');
+        const input = document.querySelector('#subject-text-input');
+        const darkToggle = document.querySelector('#dark-mode-toggle');
+
+        toggleBtn.setAttribute('aria-expanded', 'false');
+
+        darkToggle.checked = document.documentElement.getAttribute('data-theme') === 'dark';
+        darkToggle.addEventListener('change', event => {
+          applyTheme(event.target.checked ? 'dark' : 'light');
+        });
+
+        toggleBtn.addEventListener('click', async () => {
+          if (!settingsLoaded) {
+            await loadSettingsIntoForm();
+          }
+          toggleSettingsPanel();
+        });
+
+        saveBtn.addEventListener('click', onSaveSettings);
+        resetBtn.addEventListener('click', () => {
+          input.value = 'New release from';
+        });
+
+        if (backdrop) {
+          backdrop.addEventListener('click', () => toggleSettingsPanel(false));
+        }
+
+        document.addEventListener('keydown', event => {
+          if (event.key === 'Escape') {
+            toggleSettingsPanel(false);
+          }
+        });
+
+        document.addEventListener('click', event => {
+          if (!panel.classList.contains('open')) return;
+          if (panel.contains(event.target) || toggleBtn.contains(event.target)) return;
+          toggleSettingsPanel(false);
+        });
+      }
+
+
+      async function primeInitialLoad() {
+        if (!hasMore || loading) return;
+        loading = true;
+        setLoadingState(true, 'Loading releases…');
+        try {
+          const page = await requestPage(nextStart);
+          appendPlayers(page.html);
+          nextStart = page.nextStart;
+          hasMore = page.hasMore;
+          if (!hasMore) setFinishedState('No more releases found.');
+        } finally {
+          loading = false;
+        }
+
+        if (hasMore) {
+          prefetchNextPage();
+        }
+      }
+
+      async function prefetchNextPage() {
+        if (!hasMore || prefetchedPage || prefetching) return;
+        prefetching = true;
+        try {
+          prefetchedPage = await requestPage(nextStart);
+        } catch (e) {
+          prefetchedPage = null;
+        } finally {
+          prefetching = false;
+        }
+      }
+
+      async function consumeNextPage() {
+        if (!hasMore || loading) return;
+        loading = true;
+        try {
+          let usedPrefetch = Boolean(prefetchedPage);
+          let page = prefetchedPage;
+          prefetchedPage = null;
+
+          if (!page) {
+            setLoadingState(true, 'Loading more releases…');
+            page = await requestPage(nextStart);
+          } else {
+            // Prefetched page is ready; keep UI snappy.
+            setLoadingState(false);
+          }
+
+          appendPlayers(page.html);
+          nextStart = page.nextStart;
+          hasMore = page.hasMore;
+
+          if (!hasMore) {
+            setFinishedState('You reached the end.');
+          } else if (!usedPrefetch) {
+            // Keep feedback visible briefly when load was not prefetched.
+            setTimeout(() => setLoadingState(false), 120);
+          }
+        } finally {
+          loading = false;
+        }
+
+        if (hasMore) {
+          prefetchNextPage();
+        }
+      }
+
+      function setupInfiniteScroll() {
+        const sentinel = document.querySelector('#scroll-sentinel');
+        const observer = new IntersectionObserver(
+          entries => {
+            entries.forEach(entry => {
+              if (entry.isIntersecting) {
+                consumeNextPage();
+              }
+            });
+          },
+          {
+            root: null,
+            rootMargin: '1400px 0px',
+            threshold: 0
+          }
+        );
+        observer.observe(sentinel);
+      }
+
+      document.addEventListener('DOMContentLoaded', async () => {
+        setupSettingsUI();
+        await loadSettingsIntoForm();
+        setupInfiniteScroll();
+        await primeInitialLoad();
+      });
+    </script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-meta">
+          <h1 class="title">Bandcamp Inbox Player</h1>
+          <p class="subtitle">Your new Bandcamp releases, all in one place.</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="settings-toggle-btn" class="btn icon-btn" type="button" aria-label="Open settings" title="Settings">
+            <span class="material-symbols-outlined" aria-hidden="true">settings</span>
+            <span class="sr-only">Settings</span>
+          </button>
+        </div>
+      </div>
+    </header>
+    <div id="settings-backdrop" class="settings-backdrop" aria-hidden="true"></div>
+    <main class="page-shell">
+      <section id="settings-panel" class="settings-panel">
+        <div class="settings-header">
+          <h2 class="settings-title">Settings</h2>
+        </div>
+
+        <div class="setting-group">
+          <label class="settings-label" for="subject-text-input">Subject text contains</label>
+          <input id="subject-text-input" class="settings-input" type="text" placeholder="New release from">
+          <p class="settings-note">Set this to the phrase used in your Bandcamp email subject line. Example: Nouvelle sortie de</p>
+          <div class="settings-row">
+            <button id="save-settings-btn" class="btn btn-primary" type="button">Save & Reload</button>
+            <button id="reset-settings-btn" class="btn" type="button">Default</button>
+          </div>
+        </div>
+
+        <hr class="settings-divider">
+
+        <div class="setting-group">
+          <div class="toggle-row">
+            <label class="toggle-label" for="dark-mode-toggle">Dark mode</label>
+            <label class="theme-switch" aria-label="Toggle dark mode">
+              <input id="dark-mode-toggle" type="checkbox">
+              <span class="theme-switch-slider" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
+      </section>
+      <div class="players-wrapper"></div>
+      <div id="load-status" class="load-status" aria-live="polite">
+        <div class="spinner" aria-hidden="true"></div>
+        <span id="load-status-text">Loading more releases…</span>
+      </div>
+    </main>
+    <div class="page-shell">
+      <div id="scroll-sentinel" style="height: 1px;"></div>
+    </div>
+  </body>
+</html>
